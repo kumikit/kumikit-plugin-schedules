@@ -1,15 +1,14 @@
 //! `kumikit.schedules`: scheduled prompts built only with the public `kumikit-plugin` SDK
-//! (`kumikit:plugin/plugin@0.2.0`), using `kumikit:host/timers`, `kumikit:host/client`, and
-//! `kumikit:host/kv`.
+//! (plugin API 0.6), using `kumikit:host/timers`, `kumikit:host/core` and `kumikit:host/kv`.
 
 pub mod jobs;
+pub mod requests;
 
-use kumikit_plugin::client;
 use kumikit_plugin::timers::{self, Missed, Schedule};
-use kumikit_plugin::{CallContext, CommandResult, Error, ErrorCode, Plugin, kv};
+use kumikit_plugin::{CallContext, CommandResult, Error, ErrorCode, Plugin, core, kv};
 use serde_json::{Value, json};
 
-use crate::jobs::{Job, MissedPolicy, ThreadMode};
+use crate::jobs::{Job, MissedPolicy};
 
 const JOB_PREFIX: &str = "job:";
 
@@ -75,6 +74,39 @@ fn delete_job(key: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn run_command(id: &str, input: &Value) -> Result<CommandResult, Error> {
+    match id {
+        "new" => {
+            let workspaces = requests::workspaces(core::request)?;
+            let providers = requests::provider_ids(core::request)?;
+            let view = jobs::new_form_view(&workspaces, &providers);
+            Ok(CommandResult::view(view.to_string()))
+        }
+        "create" => {
+            let (job, next_run) = create_job(input)?;
+            Ok(CommandResult::message(match next_run {
+                Some(t) => format!("Scheduled `{}` (next run {t}).", job.key),
+                None => format!("Scheduled `{}`.", job.key),
+            }))
+        }
+        other => Err(err(
+            ErrorCode::NotFound,
+            format!("unknown command: {other}"),
+        )),
+    }
+}
+
+fn fire(key: &str) -> Result<(), Error> {
+    let Some(mut job) = load_job(key)? else {
+        return Err(err(ErrorCode::NotFound, format!("no saved job `{key}`")));
+    };
+    if let Some(thread) = requests::run(&job, core::request)? {
+        job.thread_id = Some(thread);
+        save_job(&job)?;
+    }
+    Ok(())
+}
+
 impl Plugin for Schedules {
     fn activate() -> Result<(), Error> {
         Ok(())
@@ -83,7 +115,16 @@ impl Plugin for Schedules {
     fn deactivate() {}
 
     fn handle(method: String, params: String, _ctx: CallContext) -> Result<String, Error> {
+        // The scheduler ignores the result. `due` is not needed: a run sends the same prompt
+        // whenever it fires.
+        if let Some(key) = method.strip_prefix("timer/") {
+            fire(key)?;
+            return Ok("null".into());
+        }
         let input: Value = serde_json::from_str(&params).unwrap_or_else(|_| json!({}));
+        if let Some(id) = method.strip_prefix("command/") {
+            return run_command(id, &input)?.to_json();
+        }
         match method.as_str() {
             "list" => {
                 let jobs = list_jobs()?;
@@ -103,71 +144,6 @@ impl Plugin for Schedules {
             }
             other => Err(err(ErrorCode::NotFound, format!("unknown method: {other}"))),
         }
-    }
-
-    fn run_command(id: String, args: String, _ctx: CallContext) -> Result<CommandResult, Error> {
-        match id.as_str() {
-            "new" => {
-                let workspaces: Vec<(String, String)> = client::list_workspaces()?
-                    .into_iter()
-                    .map(|w| (w.id, w.name))
-                    .collect();
-                let providers: Vec<String> = client::list_providers()?
-                    .into_iter()
-                    .map(|p| p.id)
-                    .collect();
-                let view = jobs::new_form_view(&workspaces, &providers);
-                Ok(CommandResult {
-                    message: None,
-                    view: Some(view.to_string()),
-                })
-            }
-            "create" => {
-                let input: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
-                let (job, next_run) = create_job(&input)?;
-                let msg = match next_run {
-                    Some(t) => format!("Scheduled `{}` (next run {t}).", job.key),
-                    None => format!("Scheduled `{}`.", job.key),
-                };
-                Ok(CommandResult {
-                    message: Some(msg),
-                    view: None,
-                })
-            }
-            other => Err(err(
-                ErrorCode::NotFound,
-                format!("unknown command: {other}"),
-            )),
-        }
-    }
-
-    fn fire(key: String, _due: String) -> Result<(), Error> {
-        let Some(mut job) = load_job(&key)? else {
-            return Err(err(ErrorCode::NotFound, format!("no saved job `{key}`")));
-        };
-        if job.mode == ThreadMode::ReuseThread
-            && let Some(tid) = job.thread_id.as_deref()
-        {
-            match client::send(tid, &job.prompt) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.code == ErrorCode::NotFound => {
-                    job.thread_id = None;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let thread = client::create_thread(
-            &job.workspace,
-            job.provider.as_deref(),
-            job.model.as_deref(),
-            Some(&job.description),
-        )?;
-        client::send(&thread.id, &job.prompt)?;
-        if job.mode == ThreadMode::ReuseThread {
-            job.thread_id = Some(thread.id);
-            save_job(&job)?;
-        }
-        Ok(())
     }
 }
 
