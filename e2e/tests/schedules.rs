@@ -154,7 +154,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.9", "client": { "name": "kumikit-schedules-e2e", "version": "0" } }),
+            json!({ "protocol": "0.25", "client": { "name": "kumikit-schedules-e2e", "version": "0" } }),
         );
         c
     }
@@ -167,6 +167,12 @@ impl Core {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
+        self.try_call(method, params)
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    /// Like `call`, but hands back the protocol error.
+    fn try_call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         self.next_id += 1;
         let id = self.next_id;
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -178,8 +184,10 @@ impl Core {
             if m["method"] == "events.event" {
                 self.events.push(m["params"].clone());
             } else if m["id"] == json!(id) {
-                assert!(m.get("error").is_none(), "{method}: {}", m["error"]);
-                return m["result"].clone();
+                return match m.get("error") {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(m["result"].clone()),
+                };
             }
         }
     }
@@ -209,6 +217,63 @@ impl Core {
         )["plugin"]
             .clone()
     }
+
+    /// The row of `kumikit.schedules`'s schedule `key` in `schedule.list`.
+    fn schedule(&mut self, key: &str) -> Value {
+        let list = self.call("schedule.list", json!({}));
+        list["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["plugin"] == "kumikit.schedules" && s["key"] == key)
+            .unwrap_or_else(|| panic!("no schedule {key}: {list}"))
+            .clone()
+    }
+
+    fn run_schedule(&mut self, key: &str) {
+        self.call(
+            "schedule.run",
+            json!({ "plugin": "kumikit.schedules", "key": key }),
+        );
+    }
+
+    /// Asks until `ready` answers; a run ends a moment after its last event.
+    fn until<T>(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> Option<T>) -> T {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Some(v) = ready(self) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The next thread created in the workspace, as announced.
+    fn created_thread(&mut self, ws_topic: &str) -> Value {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let ev = self.event(ws_topic, deadline);
+            if ev["kind"] == "thread.created" {
+                return ev["data"]["thread"].clone();
+            }
+        }
+    }
+
+    /// Waits for the thread's next turn to end; returns the turn's `turn.started` data.
+    fn finished_turn(&mut self, topic: &str) -> Value {
+        let deadline = Instant::now() + DEADLINE;
+        let mut started = Value::Null;
+        loop {
+            let ev = self.event(topic, deadline);
+            if ev["kind"] == "turn.started" {
+                started = ev["data"].clone();
+            } else if ev["kind"] == "turn.ended" {
+                assert_eq!(ev["data"]["outcome"], "done", "{ev}");
+                return started;
+            }
+        }
+    }
 }
 
 impl Drop for Core {
@@ -220,10 +285,9 @@ impl Drop for Core {
     }
 }
 
-#[test]
-fn scheduled_prompts_create_run_reuse_pause_and_delete() {
-    let bins = Bins::locate();
-    let mut core = Core::start(&bins);
+/// A core with the probe provider, `kumikit.schedules` and one open workspace.
+fn core_with_schedules(bins: &Bins) -> (Core, String) {
+    let mut core = Core::start(bins);
 
     // Install probe provider (has an `echo` model).
     let probe_stage = core.tmp.path().join("stage-probe");
@@ -234,7 +298,7 @@ fn scheduled_prompts_create_run_reuse_pause_and_delete() {
     )
     .unwrap();
     std::fs::copy(&bins.probe_wasm, probe_stage.join("plugin.wasm")).unwrap();
-    core.install_dir(&bins, "probe", &probe_stage);
+    core.install_dir(bins, "probe", &probe_stage);
 
     // Install kumikit.schedules.
     let sch_src = repo_root().join("schedules");
@@ -243,7 +307,7 @@ fn scheduled_prompts_create_run_reuse_pause_and_delete() {
     std::fs::copy(sch_src.join("plugin.toml"), sch_stage.join("plugin.toml")).unwrap();
     std::fs::copy(sch_src.join("README.md"), sch_stage.join("README.md")).unwrap();
     std::fs::copy(&bins.schedules_wasm, sch_stage.join("plugin.wasm")).unwrap();
-    let installed = core.install_dir(&bins, "schedules", &sch_stage);
+    let installed = core.install_dir(bins, "schedules", &sch_stage);
     assert_eq!(installed["id"], "kumikit.schedules");
 
     let ws = core.call(
@@ -253,6 +317,13 @@ fn scheduled_prompts_create_run_reuse_pause_and_delete() {
         .as_str()
         .unwrap()
         .to_owned();
+    (core, ws)
+}
+
+#[test]
+fn scheduled_prompts_create_run_reuse_pause_and_delete() {
+    let bins = Bins::locate();
+    let (mut core, ws) = core_with_schedules(&bins);
 
     // 1. Command `new` returns a declarative form pre-populated with our workspace and provider.
     let form_res = core.call(
@@ -433,4 +504,165 @@ fn scheduled_prompts_create_run_reuse_pause_and_delete() {
         .clone();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0]["key"], "hourly-ping");
+}
+
+/// What a user sees of a schedule: when it runs next, the thread it opens, the message it
+/// sends, and how a run that cannot start is reported.
+#[test]
+fn schedules_run_when_and_where_the_job_says() {
+    let bins = Bins::locate();
+    let (mut core, ws) = core_with_schedules(&bins);
+    let ws_topic = format!("workspace:{ws}");
+    core.call("events.subscribe", json!({ "topic": ws_topic, "after": 0 }));
+
+    // The whole form of `new`, with the open workspaces and the providers to choose from.
+    let form = core.call(
+        "command.run",
+        json!({ "plugin": "kumikit.schedules", "command": "new", "args": {} }),
+    );
+    assert!(form.get("message").is_none(), "{form}");
+    let props = &form["view"]["schema"]["properties"];
+    assert_eq!(props["workspace"]["enum"], json!([ws]));
+    assert_eq!(props["provider"]["enum"], json!(["test.probe/probe"]));
+    assert_eq!(
+        form["view"]["values"],
+        json!({
+            "workspace": ws,
+            "provider": "test.probe/probe",
+            "cron": "@daily",
+            "mode": "new_thread",
+            "missed": "skip",
+        })
+    );
+
+    // The next run is in the job's time zone (Tokyo has no DST: 09:30 is 00:30 UTC), and
+    // the message names the same time as the Schedules page.
+    let created = core.call(
+        "command.run",
+        json!({
+            "plugin": "kumikit.schedules",
+            "command": "create",
+            "args": {
+                "key": "Tokyo_1",
+                "description": "Morning report",
+                "workspace": ws,
+                "provider": "test.probe/probe",
+                "model": "echo",
+                "prompt": "report \"now\"\nplease",
+                "cron": "30 9 * * *",
+                "timeZone": "Asia/Tokyo",
+                "missed": "once",
+            }
+        }),
+    );
+    let row = core.schedule("Tokyo_1");
+    let next = row["nextRun"].as_str().unwrap().to_owned();
+    assert!(next.contains("T00:30:00"), "{next}");
+    assert_eq!(
+        created["message"],
+        format!("Scheduled `Tokyo_1` (next run {next}).")
+    );
+    assert!(created.get("view").is_none(), "{created}");
+    assert_eq!(row["cron"], "30 9 * * *");
+    assert_eq!(row["timeZone"], "Asia/Tokyo");
+    assert_eq!(row["missed"], "once");
+    assert_eq!(row["description"], "Morning report");
+
+    // A run opens an ordinary top-level thread with the job's title, provider and model,
+    // and sends exactly the prompt, as the plugin.
+    core.run_schedule("Tokyo_1");
+    let thread = core.created_thread(&ws_topic);
+    assert_eq!(thread["workspace"], ws);
+    assert_eq!(thread["title"], "Morning report");
+    assert_eq!(thread["provider"], "test.probe/probe");
+    assert_eq!(thread["model"], "echo");
+    for unset in [
+        "parent",
+        "side",
+        "permissionMode",
+        "worktreePath",
+        "options",
+    ] {
+        assert!(thread.get(unset).is_none(), "{unset}: {thread}");
+    }
+    let topic = format!("thread:{}", thread["id"].as_str().unwrap());
+    core.call("events.subscribe", json!({ "topic": topic, "after": 0 }));
+    let turn = core.finished_turn(&topic);
+    assert_eq!(turn["input"], json!({ "text": "report \"now\"\nplease" }));
+    assert_eq!(turn["from"], json!({ "plugin": "kumikit.schedules" }));
+    // Running it by hand does not move the next scheduled run.
+    core.until("the run is recorded", |c| {
+        (c.schedule("Tokyo_1")["lastOutcome"] == "ran").then_some(())
+    });
+    assert_eq!(core.schedule("Tokyo_1")["nextRun"], next);
+
+    // Without a provider the core chooses one; without a description the title is the prompt.
+    core.call(
+        "kumikit.schedules/create",
+        json!({ "key": "reused", "workspace": ws, "model": "echo", "prompt": "ping", "cron": "@hourly", "mode": "reuse_thread" }),
+    );
+    core.run_schedule("reused");
+    let first = core.created_thread(&ws_topic);
+    assert_eq!(first["title"], "Prompt: ping");
+    assert_eq!(first["provider"], "test.probe/probe");
+    let first = first["id"].as_str().unwrap().to_owned();
+    let remembered = |c: &mut Core| {
+        let jobs = c.call("kumikit.schedules/list", json!({}));
+        let job = jobs["jobs"].as_array().unwrap().iter();
+        let mut job = job.filter(|j| j["key"] == "reused");
+        job.next().unwrap()["threadId"].as_str().map(str::to_owned)
+    };
+    core.until("the job remembers its thread", |c| {
+        remembered(c).filter(|t| *t == first)
+    });
+    core.until("the run is recorded", |c| {
+        (c.schedule("reused")["lastOutcome"] == "ran").then_some(())
+    });
+
+    // When the user deleted the reused thread, the next run opens a new one and keeps it.
+    let topic = format!("thread:{first}");
+    core.call("events.subscribe", json!({ "topic": topic, "after": 0 }));
+    core.finished_turn(&topic);
+    core.call("thread.delete", json!({ "thread": first }));
+    core.run_schedule("reused");
+    let second = core.created_thread(&ws_topic)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(second, first);
+    core.until("the job remembers the new thread", |c| {
+        remembered(c).filter(|t| *t == second)
+    });
+
+    // A run that cannot open its thread is recorded as failed.
+    core.call(
+        "kumikit.schedules/create",
+        json!({ "key": "nowhere", "workspace": "no-such-workspace", "prompt": "x", "cron": "@daily" }),
+    );
+    core.run_schedule("nowhere");
+    let outcome = core.until("the failed run is recorded", |c| {
+        let o = c.schedule("nowhere")["lastOutcome"].clone();
+        o.is_string().then_some(o)
+    });
+    assert_eq!(outcome, "failed");
+
+    // A bad job is refused with its reason, and nothing is scheduled.
+    for (method, params) in [
+        (
+            "command.run",
+            json!({ "plugin": "kumikit.schedules", "command": "create", "args": { "key": "bad key" } }),
+        ),
+        ("kumikit.schedules/create", json!({ "key": "bad key" })),
+    ] {
+        let e = core.try_call(method, params).unwrap_err();
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("key may contain only"), "{e}");
+    }
+    // Clients reach methods and commands only by their declared names, never a timer.
+    for method in ["timer/Tokyo_1", "command/new", "fire"] {
+        let e = core
+            .try_call(&format!("kumikit.schedules/{method}"), json!({}))
+            .unwrap_err();
+        assert_eq!(e["data"]["code"], "method_not_found", "{method}: {e}");
+    }
 }

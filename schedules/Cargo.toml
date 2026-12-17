@@ -18,3 +18,7 @@ workspace = true
 kumikit-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# Checks the JSON of `core.request` against the protocol's own types.
+kumikit-protocol.workspace = true
